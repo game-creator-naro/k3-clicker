@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Game</title>
+<style>
+  * {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0b1020;
+    touch-action: none;
+    overscroll-behavior: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  /* 画面全体を覆い、iOS のノッチ/ホームバー領域を safe-area で避ける（CLAUDE.md 絶対規約） */
+  #stage {
+    position: fixed;
+    inset: 0;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="game" aria-label="ゲーム画面">
+    このブラウザは Canvas に対応していません。
+  </canvas>
+</div>
+<!--
+  RUNTIME_VERSION: このファイル + games/runtime/gamekit.js の組み合わせのバージョン。
+  apps/platform/src/gen/compose.ts の SUPPORTED_RUNTIME_VERSION と一致させる
+  （不一致は合成を拒否する = 保存済み HTML は不変というルールを守るため）。
+-->
+<script>var RUNTIME_VERSION = "rt-2";</script>
+<!--
+  GameKit と生成ロジックは別のスクリプト要素にする。ロジックが構文エラーでも
+  GameKit 側のエラー収集・診断チャネル確立は独立して機能する（docs/m2-design.md）。
+-->
+<script>
+// GameKit: プラットフォーム提供の固定ランタイム（依存ゼロ IIFE）。
+// AI 生成ロジックはこの window.GameKit 経由でのみ画面・入力・音を扱う
+// （docs/architecture.md 原則 4・docs/m2-design.md「固定ランタイム」）。
+//
+// 公開 API（apps/platform/src/gen/static-check.ts の許可リストと同期させること）:
+//   GameKit.run({ title, instructions, emoji, init, update(dt), draw(ctx), onTap, onDrag })
+//   GameKit.emoji(ctx, char, x, y, sizePx, color?)
+//   GameKit.text(ctx, str, x, y, { size, font, color, align, baseline }?)
+//   GameKit.score.add(n) / .set(n) / .get()
+//   GameKit.gameOver()
+//   GameKit.width() / GameKit.height()  … canvas の CSS ピクセルサイズ
+//   GameKit.sfx.play("tap" | "score" | "hit" | "clear")
+(function (global) {
+  'use strict';
+
+  // iOS Safari の Canvas は sans-serif から Apple Color Emoji へ自動フォールバックしない
+  // ため、絵文字を描く ctx.font には必ずこのスタックを使う（architecture.md 原則 4）。
+  var EMOJI_FONT_STACK = '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif';
+
+  var STATE = Object.freeze({ TITLE: 'title', PLAYING: 'playing', GAMEOVER: 'gameover' });
+
+  var MAX_DELTA_TIME = 0.1; // タブ非アクティブ復帰時などの大ジャンプ防止(s)
+  var RETRY_BUTTON_WIDTH = 220;
+  var RETRY_BUTTON_HEIGHT = 64;
+  var RETRY_BUTTON_Y_RATIO = 0.62;
+  var MAX_REPORTED_ERRORS = 20; // 診断チャネルへの連投防止（同一フレームで例外が続くケース対策）
+  var MAX_PENDING_ERRORS = MAX_REPORTED_ERRORS;
+
+  // ==========================================================================
+  // 診断チャネル（共有インターフェース 7）
+  // 親 → iframe: window.postMessage({kind:"gamekit-init", versionId}, "*", [port2])
+  // iframe → 親: port.postMessage({kind:"gamekit-error"|"gamekit-ready", ...})
+  // ==========================================================================
+
+  var diagPort = null;
+  var diagVersionId = null;
+  var reportedErrorCount = 0;
+  var pendingErrors = []; // port 確立前に発生したエラーを溜めておき、確立後にまとめて送る
+  var runSucceeded = false;
+  var readySent = false;
+
+  function sendErrorPayload(payload) {
+    reportedErrorCount += 1;
+    try {
+      diagPort.postMessage(payload);
+    } catch (e) {
+      // port が閉じている等は握りつぶす（診断送信の失敗でゲーム進行を止めない）
+    }
+  }
+
+  function reportError(message, stack) {
+    if (reportedErrorCount >= MAX_REPORTED_ERRORS) {
+      return;
+    }
+    var payload = {
+      kind: 'gamekit-error',
+      versionId: diagVersionId,
+      message: String(message === null || message === undefined ? 'unknown error' : message),
+      stack: stack ? String(stack) : undefined
+    };
+    if (!diagPort) {
+      if (pendingErrors.length < MAX_PENDING_ERRORS) {
+        pendingErrors.push(payload);
+      }
+      return;
+    }
+    sendErrorPayload(payload);
+  }
+
+  function tryReportReady() {
+    if (readySent || !diagPort || !runSucceeded) {
+      return;
+    }
+    readySent = true;
+    try {
+      diagPort.postMessage({ kind: 'gamekit-ready', versionId: diagVersionId });
+    } catch (e) {}
+  }
+
+  // オペークオリジンでは event.origin が "null" になり送信元検証に使えないため、
+  // MessageChannel の port を専有すること自体を認証代わりにする（m2-design.md）。
+  // このリスナーは GameKit スクリプトが生成ロジックより先に読み込まれるため必ず先着し、
+  // stopImmediatePropagation で後続リスナー（生成ロジックが window に登録し得るもの）
+  // に同じイベント・同じ port を渡さない。
+  global.addEventListener('message', function (event) {
+    var data = event.data;
+    if (!data || data.kind !== 'gamekit-init') {
+      return;
+    }
+    event.stopImmediatePropagation();
+    diagVersionId = typeof data.versionId === 'string' ? data.versionId : null;
+    diagPort = (event.ports && event.ports[0]) || null;
+    if (!diagPort) {
+      return;
+    }
+    for (var i = 0; i < pendingErrors.length; i++) {
+      pendingErrors[i].versionId = diagVersionId;
+      sendErrorPayload(pendingErrors[i]);
+    }
+    pendingErrors = [];
+    tryReportReady();
+  });
+
+  global.addEventListener('error', function (event) {
+    reportError(event.message, event.error && event.error.stack);
+  });
+  global.addEventListener('unhandledrejection', function (event) {
+    var reason = event.reason;
+    reportError(reason && reason.message ? reason.message : String(reason), reason && reason.stack);
+  });
+
+  // ==========================================================================
+  // 内部状態（closure に隠蔽。生成ロジックは window.GameKit 経由でしか触れない）
+  // ==========================================================================
+
+  var config = null;
+  var started = false;
+  var state = STATE.TITLE;
+  var score = 0;
+  var canvas = null;
+  var ctx = null;
+  var cssWidth = 0;
+  var cssHeight = 0;
+  var pointerId = null;
+  var pointerActive = false;
+  var lastPointerX = 0;
+  var lastPointerY = 0;
+  var lastFrameTime = 0;
+  var audioCtx = null;
+
+  // ==========================================================================
+  // Canvas / DPR
+  // ==========================================================================
+
+  function resizeCanvas() {
+    if (!canvas) {
+      return;
+    }
+    var rect = canvas.getBoundingClientRect();
+    cssWidth = rect.width;
+    cssHeight = rect.height;
+    var dpr = global.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(cssWidth * dpr));
+    canvas.height = Math.max(1, Math.round(cssHeight * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function getRelativePos(e) {
+    var rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+
+  // ==========================================================================
+  // Audio（プロシージャル SE。AudioContext はタップ起点でのみ生成/resume する）
+  // ==========================================================================
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      var AudioContextClass = global.AudioContext || global.webkitAudioContext;
+      if (!AudioContextClass) {
+        return;
+      }
+      audioCtx = new AudioContextClass();
+    }
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume()['catch'](function () {});
+    }
+  }
+
+  function playToneAt(delay, freq, freqEnd, duration, type, volume) {
+    if (!audioCtx) {
+      return;
+    }
+    var start = audioCtx.currentTime + delay;
+    var osc = audioCtx.createOscillator();
+    var gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, start);
+    if (freqEnd !== undefined) {
+      osc.frequency.linearRampToValueAtTime(freqEnd, start + duration);
+    }
+    gain.gain.setValueAtTime(volume, start);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(start);
+    osc.stop(start + duration + 0.02);
+  }
+
+  var SFX = {
+    tap: function () { playToneAt(0, 660, 880, 0.08, 'sine', 0.2); },
+    score: function () { playToneAt(0, 880, 1320, 0.12, 'triangle', 0.22); },
+    hit: function () { playToneAt(0, 220, 60, 0.35, 'sawtooth', 0.3); },
+    clear: function () {
+      playToneAt(0, 660, 880, 0.12, 'triangle', 0.2);
+      playToneAt(0.1, 990, 1320, 0.16, 'triangle', 0.2);
+    }
+  };
+
+  function playSfx(name) {
+    var fn = SFX[name];
+    if (typeof fn === 'function') {
+      fn();
+    }
+  }
+
+  // ==========================================================================
+  // 状態機械・入力
+  // ==========================================================================
+
+  function safeCall(fn, args, label) {
+    if (typeof fn !== 'function') {
+      return undefined;
+    }
+    try {
+      return fn.apply(null, args);
+    } catch (err) {
+      reportError(label + ': ' + (err && err.message ? err.message : String(err)), err && err.stack);
+      return undefined;
+    }
+  }
+
+  function safeDraw() {
+    // draw は生成ロジックが ctx の状態（fillStyle 等）を変更し得るため、
+    // GameKit 自身の HUD/タイトル/リザルト描画に影響しないよう save/restore で境界を切る。
+    ctx.save();
+    try {
+      if (typeof config.draw === 'function') {
+        config.draw(ctx);
+      }
+    } catch (err) {
+      reportError('draw: ' + (err && err.message ? err.message : String(err)), err && err.stack);
+    } finally {
+      ctx.restore();
+    }
+  }
+
+  function beginSession() {
+    score = 0;
+    pointerActive = false;
+    pointerId = null;
+    safeCall(config.init, [], 'init');
+  }
+
+  function startGame() {
+    beginSession();
+    state = STATE.PLAYING;
+    playSfx('tap');
+  }
+
+  function triggerGameOver() {
+    state = STATE.GAMEOVER;
+    pointerActive = false;
+    playSfx('hit');
+  }
+
+  function getRetryButtonRect() {
+    return {
+      x: cssWidth / 2 - RETRY_BUTTON_WIDTH / 2,
+      y: cssHeight * RETRY_BUTTON_Y_RATIO,
+      width: RETRY_BUTTON_WIDTH,
+      height: RETRY_BUTTON_HEIGHT
+    };
+  }
+
+  function isInsideRect(x, y, rect) {
+    return x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height;
+  }
+
+  function onPointerDown(e) {
+    if (e.button !== undefined && e.button > 0) {
+      return; // 右クリック等は無視
+    }
+    e.preventDefault();
+    var pos = getRelativePos(e);
+
+    if (state === STATE.TITLE) {
+      ensureAudio(); // 「タップしてスタート」ゲート: 初回タップ内で生成/resume する
+      startGame();
+      return;
+    }
+    if (state === STATE.GAMEOVER) {
+      if (isInsideRect(pos.x, pos.y, getRetryButtonRect())) {
+        ensureAudio();
+        startGame();
+      }
+      return;
+    }
+
+    // PLAYING: ドラッグ開始点として記録しつつ、離散的な「タップ」としても通知する。
+    pointerActive = true;
+    pointerId = e.pointerId;
+    lastPointerX = pos.x;
+    lastPointerY = pos.y;
+    if (canvas.setPointerCapture) {
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch (err) {
+        // 一部ブラウザで無効な pointerId の場合は無視して続行
+      }
+    }
+    safeCall(config.onTap, [{ x: pos.x, y: pos.y }], 'onTap');
+  }
+
+  function onPointerMove(e) {
+    if (state !== STATE.PLAYING || !pointerActive || e.pointerId !== pointerId) {
+      return;
+    }
+    e.preventDefault();
+    var pos = getRelativePos(e);
+    var dx = pos.x - lastPointerX;
+    var dy = pos.y - lastPointerY;
+    lastPointerX = pos.x;
+    lastPointerY = pos.y;
+    safeCall(config.onDrag, [{ x: pos.x, y: pos.y, dx: dx, dy: dy }], 'onDrag');
+  }
+
+  function onPointerUp(e) {
+    if (e.pointerId === pointerId) {
+      pointerActive = false;
+      pointerId = null;
+    }
+  }
+
+  // ==========================================================================
+  // 描画: GameKit 共通 UI（タイトル / HUD / ゲームオーバー・リトライ）
+  // ==========================================================================
+
+  // タイトル背景と同じダーク系単色。frame() が毎フレーム最初にこれで全面クリアしてから
+  // 各状態の描画を呼ぶため、タイトル画面の描画自体はもう背景を塗る必要がない
+  // （塗ると二重に塗るだけで無害だが、クリア責務を frame() 側に一本化して漏れを防ぐ）。
+  var BACKGROUND_COLOR = '#101833';
+
+  function clearCanvas() {
+    ctx.fillStyle = BACKGROUND_COLOR;
+    ctx.fillRect(0, 0, cssWidth, cssHeight);
+  }
+
+  function drawTitleScreen() {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    if (config.emoji) {
+      drawEmoji(ctx, config.emoji, cssWidth / 2, cssHeight * 0.38, 56);
+    }
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 30px sans-serif';
+    ctx.fillText(config.title || 'ゲーム', cssWidth / 2, cssHeight * 0.56);
+
+    if (config.instructions) {
+      ctx.font = '16px sans-serif';
+      ctx.fillText(config.instructions, cssWidth / 2, cssHeight * 0.66);
+    }
+
+    ctx.font = '22px sans-serif';
+    ctx.fillText('タップしてスタート', cssWidth / 2, cssHeight * 0.78);
+  }
+
+  function drawHud() {
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '20px sans-serif';
+    ctx.fillText('スコア: ' + Math.floor(score), 16, 16);
+  }
+
+  function drawRoundedRect(x, y, width, height, radius) {
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(x + width, y, x + width, y + height, radius);
+    ctx.arcTo(x + width, y + height, x, y + height, radius);
+    ctx.arcTo(x, y + height, x, y, radius);
+    ctx.arcTo(x, y, x + width, y, radius);
+    ctx.closePath();
+  }
+
+  function drawGameOverOverlay() {
+    ctx.fillStyle = 'rgba(8, 10, 24, 0.72)';
+    ctx.fillRect(0, 0, cssWidth, cssHeight);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 32px sans-serif';
+    ctx.fillText('ゲームオーバー', cssWidth / 2, cssHeight * 0.34);
+
+    ctx.font = '24px sans-serif';
+    ctx.fillText('スコア: ' + Math.floor(score), cssWidth / 2, cssHeight * 0.44);
+
+    var rect = getRetryButtonRect();
+    ctx.fillStyle = '#ff6b6b';
+    drawRoundedRect(rect.x, rect.y, rect.width, rect.height, 16);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 24px sans-serif';
+    ctx.fillText('もういちど', cssWidth / 2, rect.y + rect.height / 2);
+  }
+
+  // ==========================================================================
+  // メインループ
+  // ==========================================================================
+
+  function frame(timestamp) {
+    if (!lastFrameTime) {
+      lastFrameTime = timestamp;
+    }
+    var dt = Math.min(MAX_DELTA_TIME, (timestamp - lastFrameTime) / 1000);
+    lastFrameTime = timestamp;
+
+    if (state === STATE.PLAYING) {
+      safeCall(config.update, [dt], 'update');
+    }
+
+    // 生成ロジックの draw を呼ぶ前に必ず全面クリアする。クリアしないと前フレームの
+    // タイトル画面・移動物の軌跡・ゲームオーバーの半透明オーバーレイが重なって
+    // 残り続ける（外部レビュー P2-9）。
+    clearCanvas();
+
+    if (state === STATE.TITLE) {
+      drawTitleScreen();
+    } else if (state === STATE.PLAYING) {
+      safeDraw();
+      drawHud();
+    } else if (state === STATE.GAMEOVER) {
+      safeDraw();
+      drawGameOverOverlay();
+    }
+
+    global.requestAnimationFrame(frame);
+  }
+
+  // ==========================================================================
+  // 公開 API
+  // ==========================================================================
+
+  function validateConfig(cfg) {
+    var required = ['init', 'update', 'draw'];
+    for (var i = 0; i < required.length; i++) {
+      if (typeof cfg[required[i]] !== 'function') {
+        reportError('GameKit.run: "' + required[i] + '" は関数である必要があります');
+      }
+    }
+  }
+
+  function run(cfg) {
+    if (started) {
+      reportError('GameKit.run: 既に開始済みです（二重呼び出し）');
+      return;
+    }
+    started = true;
+    config = cfg || {};
+    validateConfig(config);
+
+    canvas = global.document.getElementById('game');
+    if (!canvas) {
+      reportError('GameKit.run: #game canvas が見つかりません');
+      return;
+    }
+    ctx = canvas.getContext('2d');
+    if (!ctx) {
+      reportError('GameKit.run: 2D コンテキストを取得できません');
+      return;
+    }
+
+    resizeCanvas();
+    global.addEventListener('resize', resizeCanvas);
+    global.addEventListener('orientationchange', function () {
+      // iOS は回転直後に viewport 寸法が確定していないことがあるため少し待つ
+      setTimeout(resizeCanvas, 150);
+    });
+    if (global.visualViewport) {
+      global.visualViewport.addEventListener('resize', resizeCanvas);
+    }
+
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerUp);
+    canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+    global.requestAnimationFrame(frame);
+
+    runSucceeded = true;
+    tryReportReady();
+  }
+
+  function resolveDrawColor(targetCtx, color) {
+    if (typeof color === 'string') {
+      return color;
+    }
+    // fillStyle にグラデーション/パターンが残ったまま絵文字を描くと iOS Safari で
+    // 描画されない/背景に同化する実害があるため、単色でなければ既定色に落とす
+    // （architecture.md 原則 4）。
+    return typeof targetCtx.fillStyle === 'string' ? targetCtx.fillStyle : '#ffffff';
+  }
+
+  function drawEmoji(targetCtx, char, x, y, size, color) {
+    var c = targetCtx || ctx;
+    c.save();
+    c.font = size + 'px ' + EMOJI_FONT_STACK;
+    c.fillStyle = resolveDrawColor(c, color);
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillText(char, x, y);
+    c.restore();
+  }
+
+  function drawText(targetCtx, str, x, y, options) {
+    var c = targetCtx || ctx;
+    options = options || {};
+    c.save();
+    var size = options.size || 16;
+    c.font = options.font || (size + 'px sans-serif');
+    c.fillStyle = resolveDrawColor(c, options.color);
+    c.textAlign = options.align || 'center';
+    c.textBaseline = options.baseline || 'middle';
+    c.fillText(str, x, y);
+    c.restore();
+  }
+
+  function scoreAdd(n) {
+    if (typeof n === 'number' && isFinite(n)) {
+      score += n;
+    }
+  }
+  function scoreSet(n) {
+    score = (typeof n === 'number' && isFinite(n)) ? n : 0;
+  }
+  function scoreGet() {
+    return score;
+  }
+
+  function gameOver() {
+    if (state === STATE.PLAYING) {
+      triggerGameOver();
+    }
+  }
+
+  function width() { return cssWidth; }
+  function height() { return cssHeight; }
+
+  var GameKit = {
+    run: run,
+    emoji: drawEmoji,
+    text: drawText,
+    score: { add: scoreAdd, set: scoreSet, get: scoreGet },
+    gameOver: gameOver,
+    width: width,
+    height: height,
+    sfx: { play: playSfx }
+  };
+
+  Object.freeze(GameKit.score);
+  Object.freeze(GameKit.sfx);
+  Object.freeze(GameKit);
+
+  // window.GameKit を書き込み不可・再定義不可にする。Object.freeze(GameKit) は
+  // オブジェクト自身のプロパティしか保護しないため、これが無いと生成ロジックが
+  // `GameKit = {...}` で参照ごとすり替えられ、上の防御が無意味になる。
+  Object.defineProperty(global, 'GameKit', {
+    value: GameKit,
+    writable: false,
+    configurable: false,
+    enumerable: true
+  });
+})(window);
+
+</script>
+<script>
+const DURATION = 30;
+const BURST_CHARS = ["✨", "⭐", "💥", "🎉", "💫", "🌟"];
+let timeLeft = DURATION;
+let elapsed = 0;
+let tapCount = 0;
+let punch = 0;
+let finished = false;
+let ripples = [];
+let pops = [];
+let bursts = [];
+
+GameKit.run({
+  title: "30秒タップチャレンジ",
+  instructions: "制限時間30秒！画面をどこでもいいのでひたすらタップして回数を競おう",
+  emoji: "👆",
+  init() {
+    timeLeft = DURATION;
+    elapsed = 0;
+    tapCount = 0;
+    punch = 0;
+    finished = false;
+    ripples = [];
+    pops = [];
+    bursts = [];
+  },
+  update(dt) {
+    elapsed += dt;
+    punch = Math.max(0, punch - dt * 5);
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      ripples[i].t += dt;
+      if (ripples[i].t >= ripples[i].life) ripples.splice(i, 1);
+    }
+    for (let i = pops.length - 1; i >= 0; i--) {
+      const p = pops[i];
+      p.t += dt;
+      p.y -= 70 * dt;
+      if (p.t >= p.life) pops.splice(i, 1);
+    }
+    for (let i = bursts.length - 1; i >= 0; i--) {
+      const b = bursts[i];
+      b.t += dt;
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.vy += 500 * dt;
+      if (b.t >= b.life) bursts.splice(i, 1);
+    }
+    if (!finished) {
+      timeLeft -= dt;
+      if (timeLeft <= 0) {
+        timeLeft = 0;
+        finished = true;
+        GameKit.sfx.play("clear");
+        GameKit.gameOver();
+      }
+    }
+  },
+  onTap({ x, y }) {
+    if (finished) return;
+    tapCount++;
+    GameKit.score.add(1);
+    GameKit.sfx.play(tapCount % 10 === 0 ? "score" : "tap");
+    punch = 1;
+    ripples.push({ x: x, y: y, t: 0, life: 0.4 });
+    pops.push({ x: x, y: y - 8, t: 0, life: 0.55 });
+
+    bursts.push({
+      char: "💥", x: x, y: y, vx: 0, vy: 0,
+      t: 0, life: 0.22, size: 26, grow: true
+    });
+    const n = 6 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < n; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const sp = 140 + Math.random() * 220;
+      bursts.push({
+        char: BURST_CHARS[Math.floor(Math.random() * BURST_CHARS.length)],
+        x: x, y: y,
+        vx: Math.cos(ang) * sp,
+        vy: Math.sin(ang) * sp - 120,
+        t: 0,
+        life: 0.5 + Math.random() * 0.3,
+        size: 16 + Math.random() * 14,
+        grow: false
+      });
+    }
+  },
+  draw(ctx) {
+    const W = GameKit.width();
+    const H = GameKit.height();
+    const cx = W / 2;
+
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#243b6b");
+    g.addColorStop(1, "#101a30");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    const ratio = Math.max(0, timeLeft / DURATION);
+    const barW = W * 0.82;
+    const barH = Math.max(10, H * 0.016);
+    const barX = (W - barW) / 2;
+    const barY = Math.max(24, H * 0.055);
+    ctx.fillStyle = "rgba(255,255,255,0.18)";
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.fillStyle = ratio > 0.3 ? "#4dd0a5" : (Math.floor(elapsed * 6) % 2 === 0 ? "#ff5a5a" : "#ffb14d");
+    ctx.fillRect(barX, barY, barW * ratio, barH);
+
+    const lowTime = timeLeft <= 5;
+    GameKit.text(ctx, "のこり " + timeLeft.toFixed(1) + "秒", cx, barY + barH + 32, {
+      size: Math.round(Math.min(W, H) * 0.055),
+      color: lowTime ? "#ff7070" : "#ffffff",
+      align: "center"
+    });
+
+    const base = Math.min(W, H) * 0.24;
+    const size = base * (1 + punch * 0.3 + Math.sin(elapsed * 3) * 0.03);
+    GameKit.emoji(ctx, "👆", cx, H * 0.45, size);
+
+    if (tapCount === 0) {
+      const a = 0.55 + Math.sin(elapsed * 5) * 0.3;
+      GameKit.text(ctx, "画面をタップ！", cx, H * 0.63, {
+        size: Math.round(Math.min(W, H) * 0.05),
+        color: "rgba(255,255,255," + a.toFixed(3) + ")",
+        align: "center"
+      });
+    }
+
+    GameKit.text(ctx, tapCount + " タップ", cx, H * 0.8, {
+      size: Math.round(Math.min(W, H) * 0.06),
+      color: "#ffd54d",
+      align: "center"
+    });
+
+    for (let i = 0; i < ripples.length; i++) {
+      const r = ripples[i];
+      const k = r.t / r.life;
+      ctx.strokeStyle = "rgba(255,255,255," + (0.8 * (1 - k)).toFixed(3) + ")";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, 14 + k * 70, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    for (let i = 0; i < bursts.length; i++) {
+      const b = bursts[i];
+      const k = b.t / b.life;
+      let s;
+      if (b.grow) {
+        s = b.size * (0.6 + k * 1.4);
+      } else {
+        s = b.size * (1 - k * 0.8);
+      }
+      if (s > 0.5) {
+        GameKit.emoji(ctx, b.char, b.x, b.y, s);
+      }
+    }
+
+    for (let i = 0; i < pops.length; i++) {
+      const p = pops[i];
+      const k = p.t / p.life;
+      GameKit.text(ctx, "+1", p.x, p.y, {
+        size: 22,
+        color: "rgba(255,235,150," + (1 - k).toFixed(3) + ")",
+        align: "center"
+      });
+    }
+  }
+});
+</script>
+</body>
+</html>
